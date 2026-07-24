@@ -183,21 +183,19 @@ impl Tile {
         if (self.get_temperature() - sharer.get_temperature()).abs() > MINIMUM_TEMPERATURE_DELTA_TO_CONSIDER {
             let self_temp = self.get_temperature();
             let sharer_temp = sharer.get_temperature();
-            exchange_energy = deltas
+            let partial_heat_capacities: Vec<f32> = deltas
                 .iter()
                 .zip(SPECIFIC_HEATS)
                 .map(|(moles, specific_heat)| {
-                moles * specific_heat * if moles.signum() > 0.0 { self_temp } else { sharer_temp }
-            }).sum();
+                moles * specific_heat
+            }).collect();
+            exchange_energy += partial_heat_capacities.iter().map(|heat_capacity| {
+                heat_capacity * if heat_capacity.signum() > 0.0 { self_temp } else { sharer_temp }
+            }).sum::<f32>();
 
-            if (deltas
-                .iter()
-                .zip(SPECIFIC_HEATS)
-                .filter(|(moles, _)| moles < &&0.0)
-                .map(|(moles, specific_heat)| moles * specific_heat).sum::<f32>() / sharer.heat_capacity()) < 0.1 
-                {
+            if (partial_heat_capacities.iter().fold(0.0, |acc, partial_heat_capacity| acc - partial_heat_capacity.min(0.0)) / sharer.heat_capacity()) < 0.1 {
                 exchange_energy += self.temperature_share(sharer, 0.4);
-                }
+            }
         }
 
         return_tile.thermal_energy.store(exchange_energy, Relaxed);

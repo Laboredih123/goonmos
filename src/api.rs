@@ -13,22 +13,28 @@ pub fn initialize(maxx: ByondValue, maxy: ByondValue, maxz: ByondValue) -> Byond
     let maxy = maxy.get_number()? as usize;
     let maxz = maxz.get_number()? as usize;
 
-    let lock = GOONMOS.lock().unwrap();
+    let lock = GOONMOS.lock().unwrap_or_else(|mut e| {
+        //kill fuckin everything, we starting over
+        **e.get_mut() = World::new();
+        GOONMOS.clear_poison();
+        e.into_inner()
+    });
+    
     lock.set_size(maxx, maxy);
     lock.set_zlevels(maxz);
-    lock.initialize_zlevel_to_map(1);
+    (0..maxz).for_each(|i| lock.initialize_zlevel_to_map(i));
 
     Ok(())
 }
 
 #[byond_fn]
-pub fn get_gas(index: ByondValue, x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<ByondValue> {
+pub fn get_gas(index: ByondValue, x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<f32> {
     let index = index.get_number()? as usize;
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
 
-    Ok(ByondValue::new_num(GOONMOS.lock().unwrap().get_gas_at_coords(index, x, y, z)))
+    Ok(GOONMOS.lock().unwrap().get_gas_at_coords(index, x, y, z))
 }
 
 #[byond_fn]
@@ -56,12 +62,12 @@ pub fn adjust_gas(value: ByondValue, index: ByondValue, x: ByondValue, y: ByondV
 }
 
 #[byond_fn]
-pub fn get_pressure(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<ByondValue> {
+pub fn get_pressure(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<f32> {
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
 
-    Ok(ByondValue::new_num(GOONMOS.lock().unwrap().get_pressure_at_coords(x, y, z)))
+    Ok(GOONMOS.lock().unwrap().get_pressure_at_coords(x, y, z))
 }
 
 #[byond_fn]
@@ -76,25 +82,25 @@ pub fn set_temperature(value: ByondValue, x: ByondValue, y: ByondValue, z: Byond
 }
 
 #[byond_fn]
-pub fn get_temperature(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<ByondValue> {
+pub fn get_temperature(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<f32> {
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
 
-    Ok(ByondValue::new_num(GOONMOS.lock().unwrap().get_temperature_at_coords(x, y, z)))
+    Ok(GOONMOS.lock().unwrap().get_temperature_at_coords(x, y, z))
 }
 
 #[byond_fn]
-pub fn get_energy(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<ByondValue> {
+pub fn get_energy(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<f32> {
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
 
-    Ok(ByondValue::new_num(GOONMOS.lock().unwrap().get_thermal_energy_at_coords(x, y, z)))
+    Ok(GOONMOS.lock().unwrap().get_thermal_energy_at_coords(x, y, z))
 }
 
 #[byond_fn]
-pub fn infodump(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<ByondValue> {
+pub fn infodump(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<String> {
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
@@ -102,7 +108,7 @@ pub fn infodump(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<Byon
     let mixture = GOONMOS.lock().unwrap().clone_tile_at_coords(x, y, z);
     let mut result = String::new();
     GASES_NAMES.iter().enumerate().for_each(|(idx, name)| {
-        let gas = mixture.gas.get_gas_by_index(idx);
+        let gas = mixture.gas.get_gas(idx);
         writeln!(&mut result, "{name} : {gas}").unwrap();
     });
     let moles = mixture.gas.moles();
@@ -116,12 +122,14 @@ pub fn infodump(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<Byon
     let thermal_energy = mixture.get_thermal_energy();
     writeln!(&mut result, "thermal energy : {thermal_energy}").unwrap();
 
-    Ok(ByondValue::new_string(result))
+    Ok(result)
 }
 
 #[byond_fn]
 pub fn tick() -> ByondResult<ByondValue> {
-    let time = std::time::Instant::now();
+    if GOONMOS.is_poisoned() { //uhoh
+        return Ok(ByondValue::new_num(1.0_f32))
+    }
     GOONMOS.lock().unwrap().process_world();
-    Ok(ByondValue::new_num(time.elapsed().as_secs_f32()))
+    Ok(ByondValue::NULL)
 }

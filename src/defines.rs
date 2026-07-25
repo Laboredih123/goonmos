@@ -58,14 +58,20 @@ pub(crate) const MINIMUM_HEAT_CAPACITY: f32 = 0.0003;
 
 pub(crate) const T_CMB: f32 = 2.7;
 
-pub(crate) const MIMINUM_TEMPERATURE: f32 = T_CMB;
+pub(crate) const T_0C: f32 = 273.15;
 
 pub(crate) const CELL_VOLUME: f32 = 2500.0;
 
-pub(crate) const IDEAL_GAS_CONSTANT: f32 = 8.3144626;
+pub(crate) const IDEAL_GAS_CONSTANT: f32 = 8.314_463;
 
 pub(crate) const MINIMUM_TEMPERATURE_DELTA_TO_CONSIDER: f32 = 1.0;
 
-pub(crate) const fn quantize(n: f32) -> f32 {
-    (n / ATMOS_EPSILON).ceil() * ATMOS_EPSILON
-}
+pub(crate) const PLASMA_MINIMUM_BURN_TEMPERATURE: f32 = T_0C + 100.0;
+
+pub(crate) const FIRE_MINIMUM_TEMPERATURE_TO_EXIST: f32 = T_0C + 100.0;
+
+pub(crate) const PLASMA_UPPER_TEMPERATURE: f32 = T_0C + 2730.0;
+
+pub(crate) const PLASMA_OXYGEN_FULLBURN: f32 = 10.0;
+
+pub(crate) const FIRE_PLASMA_ENERGY_RELEASED: f32 = 3000000.0;

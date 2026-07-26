@@ -131,6 +131,7 @@ pub fn get_tile_info(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult
     info.push(tile.heat_capacity());
     info.push(tile.get_temperature());
     info.push(tile.sharing_coefficent.load(Relaxed));
+    info.push(tile.pressure());
 
     Ok(info)
 }

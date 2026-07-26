@@ -20,17 +20,6 @@ pub(crate) const GASES: [usize; GAS_COUNT] = [
     GAS_AGENT_B,
 ];
 
-pub(crate) const GASES_NAMES: [&str; GAS_COUNT] = [
-    "oxygen",
-    "nitrogen",
-    "carbon_dioxide",
-    "toxins",
-    "farts",
-    "radgas",
-    "nitrous_oxide",
-    "oxygen_agent_b",
-];
-
 pub(crate) const SPECIFIC_HEAT_OXYGEN: f32 = 40.0;
 pub(crate) const SPECIFIC_HEAT_NITROGEN: f32 = 50.0;
 pub(crate) const SPECIFIC_HEAT_CARBON_DIOXIDE: f32 = 40.0;
@@ -75,3 +64,7 @@ pub(crate) const PLASMA_UPPER_TEMPERATURE: f32 = T_0C + 2730.0;
 pub(crate) const PLASMA_OXYGEN_FULLBURN: f32 = 10.0;
 
 pub(crate) const FIRE_PLASMA_ENERGY_RELEASED: f32 = 3000000.0;
+
+pub(crate) const MINIMUM_TEMPERATURE_START_SUPERCONDUCTION: f32 = T_0C + 220.0;
+
+pub(crate) const MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION: f32 = T_0C + 30.0;

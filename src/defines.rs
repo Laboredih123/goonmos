@@ -1,22 +1,22 @@
 pub(crate) const GAS_COUNT: usize = 8;
 
 pub(crate) const GAS_OXYGEN: usize = 0;
-pub(crate) const GAS_NITROGEN: usize = 1;
+pub(crate) const _GAS_NITROGEN: usize = 1;
 pub(crate) const GAS_CARBON_DIOXIDE: usize = 2;
 pub(crate) const GAS_TOXINS: usize = 3;
 pub(crate) const GAS_FARTS: usize = 4;
-pub(crate) const GAS_RADGAS: usize = 5;
-pub(crate) const GAS_NITROUS_OXIDE: usize = 6;
+pub(crate) const _GAS_RADGAS: usize = 5;
+pub(crate) const _GAS_NITROUS_OXIDE: usize = 6;
 pub(crate) const GAS_AGENT_B: usize = 7;
 
-pub(crate) const GASES: [usize; GAS_COUNT] = [
+pub(crate) const _GASES: [usize; GAS_COUNT] = [
     GAS_OXYGEN,
-    GAS_NITROGEN,
+    _GAS_NITROGEN,
     GAS_CARBON_DIOXIDE,
     GAS_TOXINS,
     GAS_FARTS,
-    GAS_RADGAS,
-    GAS_NITROUS_OXIDE,
+    _GAS_RADGAS,
+    _GAS_NITROUS_OXIDE,
     GAS_AGENT_B,
 ];
 
@@ -45,7 +45,7 @@ pub(crate) const ATMOS_EPSILON: f32 = 0.0001;
 
 pub(crate) const MINIMUM_HEAT_CAPACITY: f32 = 0.0003;
 
-pub(crate) const T_CMB: f32 = 2.7;
+pub(crate) const _T_CMB: f32 = 2.7;
 
 pub(crate) const T_0C: f32 = 273.15;
 

@@ -1,104 +1,159 @@
-use atomic_float::AtomicF32;
 use grid::Grid;
 use meowtonin::{ByondXYZ};
 use meowtonin::misc::{block};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, RwLock};
 
 use crate::defines::*;
 
+// my greatest sin.
+// ok so you might wonder, why do we have this?
+// well all our functions never cause threads to touch the same tiles at once
+// but rust doesnt know that
+// we cant just use the raw type, cause rust doesnt allow multiple mutable references
+// atomics work, but they ruin optimisations cause llvm doesnt like messing with em
+// cells dont work, because theyre single threaded only
+// so this type holds a cell that we tell rust ong bro this is send and sync
+// this is technically severely ungodly UB but im too cool and know all my code
+// if you EVER break the assumption that no tiles overlap woe upon you data race.
+
+#[derive(Eq, PartialEq, Debug, Clone, Default)]
+pub(crate) struct TrustMe<T: Copy> (std::cell::Cell<T>);
+
+impl<T: Copy> TrustMe<T> {
+	#[inline(always)]
+	pub(crate) const fn new(val: T) -> Self {
+		Self(std::cell::Cell::new(val))
+	}
+
+	#[inline(always)]
+	pub(crate) fn get(&self) -> T {
+		self.0.get()
+	}
+
+	#[inline(always)]
+	pub(crate) fn replace(&self, value: T) {
+		self.0.set(value);
+	}
+}
+
+impl<T: Copy> From<T> for TrustMe<T> {
+	fn from(value: T) -> Self {
+		TrustMe(value.into())
+	}
+}
+
+// we never let the tiles overlap, so lets appease rust
+unsafe impl<T: Copy> Send for TrustMe<T> {}
+unsafe impl<T: Copy> Sync for TrustMe<T> {}
+
+
 #[derive(Default, Debug)]
+#[repr(align(64))]
 pub(crate) struct GasMixtureDelta {
-	pub(crate) gases: [AtomicF32; GAS_COUNT],
-	pub(crate) thermal_energy: AtomicF32,
+	pub(crate) gases: [TrustMe<f32>; GAS_COUNT],
+	pub(crate) thermal_energy: TrustMe<f32>,
 }
 
 impl GasMixtureDelta {
+	pub(crate) fn new(gases: [f32; GAS_COUNT], thermal_energy: f32) -> Self {
+		GasMixtureDelta {
+			gases: unsafe { std::mem::transmute::<[f32; GAS_COUNT], [TrustMe<f32>; GAS_COUNT]>(gases) },
+			thermal_energy: thermal_energy.into(),
+		}
+	}
+	
+	#[inline]
 	pub(crate) fn add(&self, adder: &GasMixtureDelta) {
 		(0..GAS_COUNT).for_each(|i| {
-			let current = self.gases[i].load(Relaxed);
-			self.gases[i].store(current + adder.gases[i].load(Relaxed), Relaxed);
+			self.gases[i].replace(self.gases[i].get() + adder.gases[i].get());
 		});
 
-		let current = self.thermal_energy.load(Relaxed);
-		self.thermal_energy.store(current + adder.thermal_energy.load(Relaxed), Relaxed);
+		self.thermal_energy.replace(self.thermal_energy.get() + adder.thermal_energy.get());
 	}
-
+	
+	#[inline]
 	pub(crate) fn subtract(&self, adder: &GasMixtureDelta) {
 		(0..GAS_COUNT).for_each(|i| {
-			let current = self.gases[i].load(Relaxed);
-			self.gases[i].store(current - adder.gases[i].load(Relaxed), Relaxed);
+			self.gases[i].replace(self.gases[i].get() - adder.gases[i].get());
 		});
 
-		let current = self.thermal_energy.load(Relaxed);
-		self.thermal_energy.store(current - adder.thermal_energy.load(Relaxed), Relaxed);
+		self.thermal_energy.replace(self.thermal_energy.get() - adder.thermal_energy.get());
 	}
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
+#[repr(align(64))]
 pub(crate) struct GasMixture {
-	gases: [AtomicF32; GAS_COUNT],
-	heat_capacity: AtomicF32,
-	moles: AtomicF32,
-	recalculate: AtomicBool,
+	gases: [TrustMe<f32>; GAS_COUNT],
+	heat_capacity: TrustMe<f32>,
+	moles: TrustMe<f32>,
+	recalculate: TrustMe<bool>,
 }
 
 impl GasMixture {
+	#[inline]
 	pub(crate) fn get_gas(&self, index: usize) -> f32 {
-		self.gases[index].load(Relaxed).max(0.0)
+		self.gases[index].get()
 	}
 	
+	#[inline]
 	pub(crate) fn set_gas(&self, index: usize, value: f32) {
-		let value = if value < ATMOS_EPSILON { 0.0 } else {value};
-		self.recalculate.store(true, Relaxed);
-		self.gases[index].store(value.max(0.0), Relaxed);
+		self.recalculate.replace(true);
+		self.gases[index].replace(value);
 	}
 
+	#[inline]
 	pub(crate) fn adjust_gas(&self, index: usize, value: f32) {
-		let current = self.gases[index].load(Relaxed);
-		let value = if value.abs() < ATMOS_EPSILON { return } else {value};
-		self.recalculate.store(true, Relaxed);
-		self.set_gas(index, current + value);
+		let current = self.get_gas(index);
+		let value = current + value;
+		self.set_gas(index, value);
 	}
-
+	
 	pub(crate) fn refresh_cache(&self) {
 		let mut moles_sum = 0.0;
 		let mut heat_capacity_sum = 0.0;
-		self.gases.iter().zip(SPECIFIC_HEATS).for_each(|(moles, heat_capacity)| {
-			moles_sum += moles.load(Relaxed);
-			heat_capacity_sum += moles.load(Relaxed) * heat_capacity;
+		(0..GAS_COUNT).for_each(|idx| {
+			moles_sum += self.get_gas(idx);
+			heat_capacity_sum += self.get_gas(idx) * SPECIFIC_HEATS[idx];
 		});
-		self.moles.store(moles_sum, Relaxed);
-		self.heat_capacity.store(heat_capacity_sum, Relaxed);
-		self.recalculate.store(false, Relaxed);
+		self.moles.replace(moles_sum);
+		self.heat_capacity.replace(heat_capacity_sum);
+		self.recalculate.replace(false);
 	}
 
+	#[inline]
 	pub(crate) fn moles(&self) -> f32 {
-		if self.recalculate.load(Relaxed) {
+		if self.recalculate.get() {
 			self.refresh_cache();
 		}
-		self.moles.load(Relaxed)
+		self.moles.get()
 	}
 
+	#[inline]
 	pub(crate) fn heat_capacity(&self) -> f32 {
-		if self.recalculate.load(Relaxed) {
+		if self.recalculate.get() {
 			self.refresh_cache();
 		}
-		self.heat_capacity.load(Relaxed).max(0.0)
+		self.heat_capacity.get()
+	}
+
+	#[inline]
+	pub(crate) fn zero_out(&self) {
+		self.gases.iter().for_each(|item| { item.replace(0.0); });
+		self.recalculate.replace(true);
 	}
 }
 
-impl Clone for GasMixture {
-	fn clone(&self) -> Self {
-		let mixture = GasMixture::default();
-		mixture.gases.iter().zip(&self.gases)
-		.for_each(|(clone, us)| {
-			clone.store(us.load(Relaxed), Relaxed);
-		});
-		mixture.moles.store(self.moles(), Relaxed);
-		mixture.heat_capacity.store(self.heat_capacity(), Relaxed);
-		mixture
+
+impl From<[TrustMe<f32>; GAS_COUNT]> for GasMixture {
+	fn from(value: [TrustMe<f32>; GAS_COUNT]) -> Self {
+		GasMixture {
+			gases: value, //same sizes
+			heat_capacity: 0.0.into(),
+			moles: 0.0.into(),
+			recalculate: true.into()
+		}
 	}
 }
 
@@ -106,9 +161,8 @@ impl Clone for GasMixture {
 /////////////////////////////////////////////////////////////////////////////////
 
 
-#[derive(Default, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TileStatus {
-	#[default]
 	/// Open tile
 	Normal,
 	/// Constantly shares with an environment
@@ -119,81 +173,90 @@ pub(crate) enum TileStatus {
 	Sealed,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug, Clone)]
+#[repr(align(64))]
 pub(crate) struct Tile {
 	pub(crate) gas: GasMixture,
-	pub(crate) status: TileStatus,
-	pub(crate) heat_capacity: AtomicF32,
-	pub(crate) thermal_energy: AtomicF32,
-	pub(crate) wall: AtomicBool,
-	pub(crate) sharing_coefficent: AtomicF32,
-	superconducting: AtomicBool,
+	pub(crate) status: TrustMe<TileStatus>,
+	pub(crate) heat_capacity: TrustMe<f32>,
+	pub(crate) thermal_energy: TrustMe<f32>,
+	pub(crate) wall: TrustMe<bool>,
+	pub(crate) sharing_coefficent: TrustMe<f32>,
+	superconducting: TrustMe<bool>,
 }
 
-
-impl Clone for Tile {
-	fn clone(&self) -> Tile {
+impl Default for Tile {
+	fn default() -> Self {
 		Tile {
-			gas: self.gas.clone(),
-			status: self.status.clone(),
-			heat_capacity: AtomicF32::from(self.heat_capacity.load(Relaxed)),
-			thermal_energy: AtomicF32::from(self.thermal_energy.load(Relaxed)),
-			wall: AtomicBool::from(self.wall.load(Relaxed)),
-			sharing_coefficent: AtomicF32::from(self.sharing_coefficent.load(Relaxed)),
-			superconducting: AtomicBool::from(self.superconducting.load(Relaxed)),
+			gas: GasMixture::default(),
+			status: TileStatus::Normal.into(),
+			heat_capacity: 20000.0.into(),
+			thermal_energy: 0.0.into(),
+			wall: false.into(),
+			sharing_coefficent: 0.2.into(),
+			superconducting: false.into(),
 		}
 	}
 }
 
+
 impl Tile {
 	pub(crate) fn heat_capacity(&self) -> f32 {
-		self.heat_capacity.load(Relaxed).max(0.0) + self.gas.heat_capacity()
+		self.heat_capacity.get() + self.gas.heat_capacity()
 	}
 
+	
 	pub(crate) fn get_thermal_energy(&self) -> f32 {
-		self.thermal_energy.load(Relaxed).max(0.0)
+		self.thermal_energy.get()
 	}
 
+	
 	pub(crate) fn change_thermal_energy(&self, value: f32) {
-		self.thermal_energy.store(self.get_thermal_energy() + value, Relaxed);
+		let new_value = self.get_thermal_energy() + value;
+		if !new_value.is_finite() { return; }
+		self.thermal_energy.replace(new_value);
 	}
 
+	
 	pub(crate) fn get_temperature(&self) -> f32 {
 		self.get_thermal_energy() / self.heat_capacity()
 	}
 
+	
 	pub(crate) fn set_temperature(&self, value: f32) {
-		self.thermal_energy.store(value * self.heat_capacity(), Relaxed);
+		let new_value = value * self.heat_capacity();
+		if !new_value.is_finite() { return; }
+		self.thermal_energy.replace(new_value);
 	}
 
+	
 	pub(crate) fn pressure(&self) -> f32 {
 		(self.gas.moles() * IDEAL_GAS_CONSTANT * self.get_temperature()) / CELL_VOLUME
 	}
 
-	pub(crate) fn share(&self, sharer: &Tile, our_coeff: f32, sharer_coeff: f32) -> GasMixtureDelta {
-		let return_tile = GasMixtureDelta::default();
-		let mut deltas: [f32; GAS_COUNT] = [0.0; GAS_COUNT];
-		(0..GAS_COUNT).for_each(|i| {
-			let delta = self.gas.get_gas(i) - sharer.gas.get_gas(i);
-			deltas[i] = if delta.signum() > 0.0 { delta * our_coeff } else { delta * sharer_coeff };
-		});
+	
+	pub(crate) fn share(&self, sharer: &Tile, our_coeff: f32, sharer_coeff: f32) -> Option<GasMixtureDelta> {
+		if sharer.wall.get() || sharer.status.get() == TileStatus::Sealed || (
+			sharer.status.get() == TileStatus::Immutable && self.status.get() == TileStatus::Immutable) {
+				return None
+			}
 
-		(0..GAS_COUNT).for_each(|i| {
-			return_tile.gases[i].store(deltas[i], Relaxed);
+		let deltas: [f32; GAS_COUNT] = core::array::from_fn(|idx| {
+			let delta = self.gas.get_gas(idx) - sharer.gas.get_gas(idx);
+			let scaled_delta = if delta > 0.0 { delta * our_coeff } else { delta * sharer_coeff };
+			if scaled_delta.abs() > ATMOS_EPSILON { scaled_delta } else { 0.0 }
 		});
 		
 		let mut exchange_energy = 0.0;
 		if (self.get_temperature() - sharer.get_temperature()).abs() > MINIMUM_TEMPERATURE_DELTA_TO_CONSIDER {
 			let self_temp = self.get_temperature();
 			let sharer_temp = sharer.get_temperature();
-			let partial_heat_capacities: Vec<f32> = deltas
-				.iter()
-				.zip(SPECIFIC_HEATS)
-				.map(|(moles, specific_heat)| {
-				moles * specific_heat
-			}).collect();
+			let partial_heat_capacities: [f32; GAS_COUNT] = core::array::from_fn(|idx| {
+				deltas[idx] * SPECIFIC_HEATS[idx]
+			});
+
 			exchange_energy += partial_heat_capacities.iter().map(|heat_capacity| {
-				heat_capacity * if heat_capacity.signum() > 0.0 { self_temp } else { sharer_temp }
+				heat_capacity * if *heat_capacity > 0.0 { self_temp } else { sharer_temp }
 			}).sum::<f32>();
 
 			if (partial_heat_capacities.iter().fold(0.0, |acc, partial_heat_capacity| acc - partial_heat_capacity.min(0.0)) / sharer.heat_capacity()) < 0.1 {
@@ -201,25 +264,16 @@ impl Tile {
 			}
 		}
 
-		return_tile.thermal_energy.store(exchange_energy, Relaxed);
-		
-		return_tile
+		Some(GasMixtureDelta::new(deltas, exchange_energy))
 	}
 
 	/// positive means us to them
+	
 	pub(crate) fn temperature_share(&self, sharer: &Tile, coeff: f32) -> f32 {
-		let delta = self.get_temperature() - sharer.get_temperature();
-		let mut heat = 0.0;
-		if delta.abs() > MINIMUM_TEMPERATURE_DELTA_TO_CONSIDER {
-			let our = self.heat_capacity();
-			let their = sharer.heat_capacity();
-			if our > MINIMUM_HEAT_CAPACITY && their > MINIMUM_HEAT_CAPACITY {
-				heat = (coeff * delta * our * their) / (our + their);
-			}
-		}
-		heat
+		self.temperature_expose(sharer.get_temperature(), sharer.heat_capacity(), coeff)
 	}
 
+	
 	pub(crate) fn temperature_expose(&self, sharer_temperature: f32, sharer_heat_capacity: f32, coeff: f32) -> f32 {
 		let delta = self.get_temperature() - sharer_temperature;
 		let mut heat = 0.0;
@@ -232,7 +286,12 @@ impl Tile {
 		heat
 	}
 
+	
 	pub(crate) fn react(&self) {
+		if matches!(self.status.get(), TileStatus::Immutable | TileStatus::Sealed) {
+			return;
+		}
+
 		if self.get_temperature() > 900.0 && self.gas.get_gas(GAS_TOXINS) > ATMOS_EPSILON && self.gas.get_gas(GAS_CARBON_DIOXIDE) > ATMOS_EPSILON {
 			if self.gas.get_gas(GAS_AGENT_B) > ATMOS_EPSILON {
 				let reaction_rate = (self.gas.get_gas(GAS_CARBON_DIOXIDE)*0.75)
@@ -278,30 +337,48 @@ impl Tile {
 				self.gas.adjust_gas(GAS_CARBON_DIOXIDE, plasma_burn_rate / 3.0);
 				self.change_thermal_energy(FIRE_PLASMA_ENERGY_RELEASED * plasma_burn_rate);
 			}
-
 		}
 	}
 
+	
 	pub(crate) fn check_superconduction(&self, starting: bool) {
-		match self.status {
+		match self.status.get() {
 			TileStatus::Immutable => return,
 			TileStatus::Sealed => return,
 			_ => (),
 		}
 
-		self.superconducting.store(
-			self.get_temperature() > if starting { MINIMUM_TEMPERATURE_START_SUPERCONDUCTION } else { MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION }, Relaxed);
+		self.superconducting.replace(self.get_temperature() > if starting { MINIMUM_TEMPERATURE_START_SUPERCONDUCTION } else { MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION });
 	}
 
 	pub(crate) fn apply(&self, adder: &GasMixtureDelta) {
-		if self.status == TileStatus::Sealed || self.status == TileStatus::Immutable {
-			return;
+		match self.status.get() {
+			TileStatus::Sealed => return,
+			TileStatus::Immutable => return,
+			_ => (),
 		}
-		self.change_thermal_energy(adder.thermal_energy.load(Relaxed));
+		self.change_thermal_energy(adder.thermal_energy.get());
 
 		(0..GAS_COUNT).for_each(|i| {
-			self.gas.adjust_gas(i, adder.gases[i].load(Relaxed));
+			self.gas.adjust_gas(i, adder.gases[i].get());
 		});
+	}
+
+	pub(crate) fn remove_ratio(&self, ratio: f32) -> GasMixtureDelta {
+		let ratio = ratio.clamp(0.0, 1.0);
+		if ratio == 0.0 { return GasMixtureDelta::default(); }
+		let mut deltas: [f32; GAS_COUNT] = [0.0; GAS_COUNT];
+		let mut thermal_energy = 0.0;
+		let temperature = self.get_temperature();
+		SPECIFIC_HEATS.iter().enumerate().for_each(|(idx, specific_heat)| {
+			let delta = self.gas.get_gas(idx) * ratio;
+			deltas[idx] = delta;
+			thermal_energy += delta * specific_heat * temperature;
+			self.gas.adjust_gas(idx, -delta);
+		});
+		self.change_thermal_energy(-thermal_energy);
+
+		GasMixtureDelta::new(deltas, thermal_energy)
 	}
 }
 
@@ -343,10 +420,6 @@ impl Zlevel {
 		self.tiles.get(x, y)
 	}
 
-	pub(crate) fn get_mut_coords(&mut self, x: usize, y: usize) -> &mut Tile {
-		self.tiles.get_mut(x, y).expect("Tile doesn't exist!")
-	}
-
 	pub(crate) fn precalculate_wall_sides(&self) {
 		self.tiles.flatten()
 		.par_iter()
@@ -354,22 +427,45 @@ impl Zlevel {
 		.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
 		.for_each(|(row, col, tile)| {
 			let mut count = 1.0;
-			if self.try_get_coords(row, col+1).is_some_and(|neigbhor| !neigbhor.wall.load(Relaxed)) { count += 1.0; }
-			if self.try_get_coords(row+1, col).is_some_and(|neigbhor| !neigbhor.wall.load(Relaxed)) { count += 1.0; }
-			if col > 0 {
-				if self.try_get_coords(row, col-1).is_some_and(|neigbhor| !neigbhor.wall.load(Relaxed)) { count += 1.0; }
-			}
-			if row > 0 {
-				if self.try_get_coords(row-1, col).is_some_and(|neigbhor| !neigbhor.wall.load(Relaxed)) { count += 1.0; }
-			}
+			if let TileStatus::Exposed(_) = tile.status.get() { count += 1.0}
+			if self.try_get_coords(row, col+1).is_some_and(|neighbor| !neighbor.wall.get()) { count += 1.0; }
+			if self.try_get_coords(row+1, col).is_some_and(|neighbor| !neighbor.wall.get()) { count += 1.0; }
+			if col > 0 && self.try_get_coords(row, col-1).is_some_and(|neighbor| !neighbor.wall.get()) { count += 1.0; }
+			if row > 0 && self.try_get_coords(row-1, col).is_some_and(|neighbor| !neighbor.wall.get()) { count += 1.0; }
 
-			tile.sharing_coefficent.store(1.0 / count, Relaxed);
+			tile.sharing_coefficent.replace(1.0 / count);
 		});
+	}
+
+	pub(crate) fn set_wall(&self, row: usize, col: usize, wall: bool) {
+		let tile = self.try_get_coords(row, col).unwrap();
+		if tile.wall.get() == wall {
+			return;
+		}
+		tile.wall.replace(wall);
+		let change = if wall { -1.0 } else { 1.0 };
+
+		let update_sharer = |neighbor: &Tile| {
+			let old = (1.0 / neighbor.sharing_coefficent.get()).round();
+			neighbor.sharing_coefficent.replace(1.0 / (old + change));
+			Some(())
+		};
+
+		self.try_get_coords(row, col+1).and_then(update_sharer);
+		self.try_get_coords(row+1, col).and_then(update_sharer);
+		if col > 0 {
+			self.try_get_coords(row, col-1).and_then(update_sharer);
+		}
+		if row > 0 {
+			self.try_get_coords(row-1, col).and_then(update_sharer);
+		}
+
+		if wall { tile.gas.zero_out(); }
 	}
 
 	pub(crate) fn process_flow(&self) {
 		let deltas: Grid<GasMixtureDelta> = Grid::new(self.tiles.rows(), self.tiles.cols());
-
+		
 		self.tiles.flatten()
 		.par_iter()
 		.enumerate()
@@ -377,24 +473,27 @@ impl Zlevel {
 		.filter(|(row, col, _)| {
 			(row + col) % 2 == 0
 		}).for_each(|(row, col, tile)| {
-			if !(tile.wall.load(Relaxed) || tile.status == TileStatus::Sealed) {
-				let our_coeff = tile.sharing_coefficent.load(Relaxed);
+			if !(tile.wall.get() || tile.status.get() == TileStatus::Sealed) {
+				let our_coeff = tile.sharing_coefficent.get();
+
+				if let TileStatus::Exposed(idx) = tile.status.get()
+					&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx) 
+						&& let Some(delta) = tile.share(&environment, our_coeff, 0.5) {
+							deltas[(row, col)].subtract(&delta);
+				}
+
 				let up = self.try_get_coords(row, col+1);
-				if let Some(neighbor) = up && 
-				!(neighbor.wall.load(Relaxed) ||
-				neighbor.status == TileStatus::Sealed) {
-					let delta = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.load(Relaxed));
-					deltas[(row,col)].subtract(&delta);
-					deltas[(row,col+1)].add(&delta);
+				if let Some(neighbor) = up
+					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+						deltas[(row,col)].subtract(&delta);
+						deltas[(row,col+1)].add(&delta);
 				}
 				
 				let right = self.try_get_coords(row+1, col);
-				if let Some(neighbor) = right &&
-				!(neighbor.wall.load(Relaxed) ||
-				neighbor.status == TileStatus::Sealed) {
-					let delta = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.load(Relaxed));
-					deltas[(row,col)].subtract(&delta);
-					deltas[(row+1,col)].add(&delta);
+				if let Some(neighbor) = right
+					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+						deltas[(row,col)].subtract(&delta);
+						deltas[(row+1,col)].add(&delta);
 				}
 			}
 		});
@@ -406,24 +505,27 @@ impl Zlevel {
 		.filter(|(row, col, _)| {
 			(row + col) % 2 == 1
 		}).for_each(|(row, col, tile)| {
-			if !(tile.wall.load(Relaxed) || tile.status == TileStatus::Sealed) {
-				let our_coeff = tile.sharing_coefficent.load(Relaxed);
+			if !(tile.wall.get() || tile.status.get() == TileStatus::Sealed) {
+				let our_coeff = tile.sharing_coefficent.get();
+
+				if let TileStatus::Exposed(idx) = tile.status.get()
+					&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx)
+						&& let Some(delta) = tile.share(&environment, our_coeff, 0.5) {
+							deltas[(row, col)].subtract(&delta);
+				}
+
 				let up = self.try_get_coords(row, col+1);
-				if let Some(neighbor) = up && 
-				!(neighbor.wall.load(Relaxed) ||
-				neighbor.status == TileStatus::Sealed) {
-					let delta = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.load(Relaxed));
-					deltas[(row,col)].subtract(&delta);
-					deltas[(row,col+1)].add(&delta);
+				if let Some(neighbor) = up
+					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+						deltas[(row,col)].subtract(&delta);
+						deltas[(row,col+1)].add(&delta);
 				}
 				
 				let right = self.try_get_coords(row+1, col);
-				if let Some(neighbor) = right &&
-				!(neighbor.wall.load(Relaxed) ||
-				neighbor.status == TileStatus::Sealed) {
-					let delta = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.load(Relaxed));
-					deltas[(row,col)].subtract(&delta);
-					deltas[(row+1,col)].add(&delta);
+				if let Some(neighbor) = right
+					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+						deltas[(row,col)].subtract(&delta);
+						deltas[(row+1,col)].add(&delta);
 				}
 			}
 		});
@@ -439,62 +541,70 @@ impl Zlevel {
 	}
 
 	fn process_superconduction(&self) {
-		let deltas: Grid<AtomicF32> = Grid::new(self.tiles.rows(), self.tiles.cols());
+		let deltas: Grid<TrustMe<f32>> = Grid::new(self.tiles.rows(), self.tiles.cols());
 
-		self.tiles.flatten()
-		.par_iter()
-		.enumerate()
-		.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
-		.filter(|(row, col, _)| {
+			self.tiles.flatten()
+			.par_iter()
+			.enumerate()
+			.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
+			.filter(|(row, col, _)| {
 			(row + col) % 2 == 0
-		}).for_each(|(row, col, tile)| {
-			if tile.superconducting.load(Relaxed) {
-				let mut our_heat_delta = deltas[(row,col)].load(Relaxed);
-				let up = self.try_get_coords(row, col+1);
-				if let Some(neighbor) = up && 
-				neighbor.status != TileStatus::Sealed {
-					let delta = tile.temperature_share(neighbor, 0.18);
-					our_heat_delta -= delta;
-					deltas[(row,col+1)].store(deltas[(row,col+1)].load(Relaxed) + delta, Relaxed);
-					neighbor.check_superconduction(false);
-				}
-				
-				let right = self.try_get_coords(row+1, col);
-				if let Some(neighbor) = right &&
-				neighbor.status != TileStatus::Sealed {
-					let delta = tile.temperature_share(neighbor, 0.18);
-					our_heat_delta -= delta;
-					deltas[(row+1,col)].store(deltas[(row+1,col)].load(Relaxed) + delta, Relaxed);
-					neighbor.check_superconduction(false);
-				}
+			}).for_each(|(row, col, tile)| {
+				if tile.superconducting.get() {
+					let wall = tile.wall.get();
+					let mut our_heat_delta = deltas[(row,col)].get();
 
-				if col > 0 {
-					let down = self.try_get_coords(row, col-1);
-					if let Some(neighbor) = down && 
-					neighbor.status != TileStatus::Sealed {
+					if let TileStatus::Exposed(idx) = tile.status.get()
+						&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx)
+						&& (wall || environment.wall.get()) {
+							our_heat_delta -= tile.temperature_share(&environment, 0.18);
+						}
+
+					let up = self.try_get_coords(row, col+1);
+					if let Some(neighbor) = up && (wall || neighbor.wall.get()) && 
+					neighbor.status.get() != TileStatus::Sealed {
 						let delta = tile.temperature_share(neighbor, 0.18);
 						our_heat_delta -= delta;
-						deltas[(row,col-1)].store(deltas[(row,col-1)].load(Relaxed) + delta, Relaxed);
+						deltas[(row,col+1)].replace(deltas[(row,col+1)].get() + delta);
 						neighbor.check_superconduction(false);
 					}
-				}
-				
-				if row > 0 {
-					let left = self.try_get_coords(row-1, col);
-					if let Some(neighbor) = left && 
-					neighbor.status != TileStatus::Sealed {
+					
+					let right = self.try_get_coords(row+1, col);
+					if let Some(neighbor) = right && (wall || neighbor.wall.get()) && 
+					neighbor.status.get() != TileStatus::Sealed {
 						let delta = tile.temperature_share(neighbor, 0.18);
 						our_heat_delta -= delta;
-						deltas[(row-1,col)].store(deltas[(row-1,col)].load(Relaxed) + delta, Relaxed);
+						deltas[(row+1,col)].replace(deltas[(row+1,col)].get() + delta);
 						neighbor.check_superconduction(false);
 					}
+
+					if col > 0 {
+						let down = self.try_get_coords(row, col-1);
+						if let Some(neighbor) = down && (wall || neighbor.wall.get()) &&
+						neighbor.status.get() != TileStatus::Sealed {
+							let delta = tile.temperature_share(neighbor, 0.18);
+							our_heat_delta -= delta;
+							deltas[(row,col-1)].replace(deltas[(row,col-1)].get() + delta);
+							neighbor.check_superconduction(false);
+						}
+					}
+					
+					if row > 0 {
+						let left = self.try_get_coords(row-1, col);
+						if let Some(neighbor) = left && (wall || neighbor.wall.get()) && 
+						neighbor.status.get() != TileStatus::Sealed {
+							let delta = tile.temperature_share(neighbor, 0.18);
+							our_heat_delta -= delta;
+							deltas[(row-1,col)].replace(deltas[(row-1,col)].get() + delta);
+							neighbor.check_superconduction(false);
+						}
+					}
+
+					our_heat_delta -= tile.temperature_expose(2.7, 7000.0, 0.15);
+
+					deltas[(row,col)].replace(our_heat_delta);
 				}
-
-				our_heat_delta -= tile.temperature_expose(2.7, 7000.0, 0.15);
-
-				deltas[(row,col)].store(our_heat_delta, Relaxed);
-			}
-		});
+			});
 
 		self.tiles.flatten()
 		.par_iter()
@@ -503,60 +613,68 @@ impl Zlevel {
 		.filter(|(row, col, _)| {
 			(row + col) % 2 == 1
 		}).for_each(|(row, col, tile)| {
-			if tile.superconducting.load(Relaxed) {
-				let mut our_heat_delta = deltas[(row,col)].load(Relaxed);
+			if tile.superconducting.get() {
+				let wall = tile.wall.get();
+				let mut our_heat_delta = deltas[(row,col)].get();
+
+				if let TileStatus::Exposed(idx) = tile.status.get()
+					&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx)
+					&& (wall || environment.wall.get()) {
+						our_heat_delta -= tile.temperature_share(&environment, 0.18);
+					}
+
 				let up = self.try_get_coords(row, col+1);
-				if let Some(neighbor) = up && 
-				neighbor.status != TileStatus::Sealed {
+				if let Some(neighbor) = up && (wall || neighbor.wall.get()) && 
+				neighbor.status.get() != TileStatus::Sealed {
 					let delta = tile.temperature_share(neighbor, 0.18);
 					our_heat_delta -= delta;
-					deltas[(row,col+1)].store(deltas[(row,col+1)].load(Relaxed) + delta, Relaxed);
+					deltas[(row,col+1)].replace(deltas[(row,col+1)].get() + delta);
 					neighbor.check_superconduction(false);
 				}
 				
 				let right = self.try_get_coords(row+1, col);
-				if let Some(neighbor) = right &&
-				neighbor.status != TileStatus::Sealed {
+				if let Some(neighbor) = right && (wall || neighbor.wall.get()) && 
+				neighbor.status.get() != TileStatus::Sealed {
 					let delta = tile.temperature_share(neighbor, 0.18);
 					our_heat_delta -= delta;
-					deltas[(row+1,col)].store(deltas[(row+1,col)].load(Relaxed) + delta, Relaxed);
+					deltas[(row+1,col)].replace(deltas[(row+1,col)].get() + delta);
 					neighbor.check_superconduction(false);
 				}
 
 				if col > 0 {
 					let down = self.try_get_coords(row, col-1);
-					if let Some(neighbor) = down && 
-					neighbor.status != TileStatus::Sealed {
+					if let Some(neighbor) = down && (wall || neighbor.wall.get()) &&
+					neighbor.status.get() != TileStatus::Sealed {
 						let delta = tile.temperature_share(neighbor, 0.18);
 						our_heat_delta -= delta;
-						deltas[(row,col-1)].store(deltas[(row,col-1)].load(Relaxed) + delta, Relaxed);
+						deltas[(row,col-1)].replace(deltas[(row,col-1)].get() + delta);
 						neighbor.check_superconduction(false);
 					}
 				}
 				
 				if row > 0 {
 					let left = self.try_get_coords(row-1, col);
-					if let Some(neighbor) = left && 
-					neighbor.status != TileStatus::Sealed {
+					if let Some(neighbor) = left && (wall || neighbor.wall.get()) && 
+					neighbor.status.get() != TileStatus::Sealed {
 						let delta = tile.temperature_share(neighbor, 0.18);
 						our_heat_delta -= delta;
-						deltas[(row-1,col)].store(deltas[(row-1,col)].load(Relaxed) + delta, Relaxed);
+						deltas[(row-1,col)].replace(deltas[(row-1,col)].get() + delta);
 						neighbor.check_superconduction(false);
 					}
 				}
 
 				our_heat_delta -= tile.temperature_expose(2.7, 7000.0, 0.15);
 
-				deltas[(row,col)].store(our_heat_delta, Relaxed);
+				deltas[(row,col)].replace(our_heat_delta);
 			}
 		});
 
 		self.tiles.flatten().par_iter().zip(deltas.flatten()).for_each(|(grid, delta)| {
-			match grid.status {
+			match grid.status.get() {
 				TileStatus::Immutable => (),
 				TileStatus::Sealed => (),
 				_ => {
-					grid.change_thermal_energy(delta.load(Relaxed));
+					grid.change_thermal_energy(delta.get());
 					grid.check_superconduction(false);
 				},
 			}
@@ -579,14 +697,14 @@ pub(crate) static GOONMOS: RwLock<World> = RwLock::new(World::new());
 
 pub(crate) struct World {
 	zlevels: Mutex<Vec<Zlevel>>,
-	maxx: AtomicUsize,
-	maxy: AtomicUsize,
+	maxx: TrustMe<usize>,
+	maxy: TrustMe<usize>,
 	pub(crate) environments: RwLock<Vec<Tile>>,
 }
 
 impl World {
 	pub(crate) const fn new() -> Self {
-		World { zlevels: Mutex::new(Vec::new()), maxx: AtomicUsize::new(0), maxy: AtomicUsize::new(0), environments: RwLock::new(Vec::new())}
+		World { zlevels: Mutex::new(Vec::new()), maxx: TrustMe::new(0), maxy: TrustMe::new(0), environments: RwLock::new(Vec::new())}
 	}
 
 	pub(crate) fn set_zlevels(&self, new_z: usize) {
@@ -595,7 +713,7 @@ impl World {
 		if new_z > lock.len() {
 			(0..(new_z-lock.len()))
 			.for_each(|_| { 
-				lock.push(Zlevel::new(self.maxx.load(Relaxed), self.maxy.load(Relaxed)));
+				lock.push(Zlevel::new(self.maxx.get(), self.maxy.get()));
 			});
 		} else {
 			self.zlevels.lock().unwrap().truncate(new_z);
@@ -603,8 +721,8 @@ impl World {
 	}
 
 	pub(crate) fn set_size(&self, maxx: usize, maxy: usize) {
-		self.maxx.store(maxx, Relaxed);
-		self.maxy.store(maxy, Relaxed);
+		self.maxx.replace(maxx);
+		self.maxy.replace(maxy);
 		self.zlevels.lock().unwrap().iter_mut().for_each(|x| x.set_size(maxx, maxy));
 	}
 
@@ -614,32 +732,49 @@ impl World {
 	}
 
 	pub(crate) fn initialize_zlevel_to_map(&self, z: usize) {
-		let lock = &mut self.zlevels.lock().unwrap()[z];
+		let lock = &self.zlevels.lock().unwrap()[z];
 		let z = z + 1;
-		let map_zlevel = block(
-			ByondXYZ::from((1, 1, z as u16)),
-			ByondXYZ::from((self.maxx.load(Relaxed) as u16, self.maxy.load(Relaxed) as u16, z as u16))).expect("Can't find that block!");
-		map_zlevel.iter().for_each(|turf| {
+		block(
+	ByondXYZ::from((1, 1, z as u16)),
+	ByondXYZ::from((self.maxx.get() as u16, self.maxy.get() as u16, z as u16)))
+		.expect("Can't find that block!")
+		.iter()
+		.map(|turf| {
 			let coords = turf.xyz().unwrap();
-			let tile = lock.get_mut_coords(coords.x() as usize - 1, coords.y() as usize - 1);
-			let starting_mix: Vec<f32> = turf.call("starting_air", [()]).unwrap();
+			let default: Vec<f32> = turf.call("goonmos_init", [()]).unwrap();
+			let gas: [f32; GAS_COUNT] = core::array::from_fn(|idx| {
+				default[idx]
+			});
+			let other: [f32; 5] = core::array::from_fn(|idx| {
+				default[GAS_COUNT+idx]
+			});
+			((coords.x() as usize - 1, coords.y() as usize - 1), gas, other)
+		})
+		.collect::<Vec<((usize, usize), [f32; GAS_COUNT], [f32; 5])>>()
+		.par_iter()
+		.for_each(|((x, y), gases, other)| {
+			let tile = lock.try_get_coords(*x, *y).unwrap();
 			(0..GAS_COUNT).for_each(|gas_idx| {
-				tile.gas.set_gas(gas_idx, starting_mix[gas_idx]);
+				tile.gas.set_gas(gas_idx, gases[gas_idx]);
 			});
 			
-			tile.heat_capacity.store(starting_mix[GAS_COUNT], Relaxed);
-			tile.set_temperature(starting_mix[GAS_COUNT+1]);
-			tile.status = match starting_mix[GAS_COUNT+2] as usize {
+			tile.heat_capacity.replace(other[0]);
+			tile.set_temperature(other[1]);
+			tile.status.replace(match other[2] as usize {
 				0 => TileStatus::Normal,
 				1 => TileStatus::Sealed,
 				2 => TileStatus::Immutable,
-				3 => TileStatus::Exposed(starting_mix[GAS_COUNT+3] as usize),
+				3 => TileStatus::Exposed(other[3] as usize),
 				_ => panic!("dumb fuck!"),
-			};
-			tile.wall.store(starting_mix[GAS_COUNT+4] as usize != 0, Relaxed);
+			});
+			tile.wall.replace(other[4] != 0.0);
 		});
 
 		lock.precalculate_wall_sides();
+	}
+
+	pub(crate) fn try_get_environment(&self, idx: usize) -> Option<Tile> {
+		self.environments.read().unwrap().get(idx).cloned()
 	}
 
 	pub(crate) fn get_gas_at_coords(&self, index: usize, x: usize, y: usize, z: usize) -> f32 {
@@ -676,6 +811,10 @@ impl World {
 
 	pub(crate) fn get_thermal_energy_at_coords(&self, x: usize, y: usize, z: usize) -> f32 {
 		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").get_thermal_energy()
+	}
+
+	pub(crate) fn set_wall_at_coords(&self, x: usize, y: usize, z: usize, wall: bool) {
+		self.zlevels.lock().unwrap()[z].set_wall(x, y, wall);
 	}
 
 	pub(crate) fn process_world(&self) {

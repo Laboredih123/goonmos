@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering::Relaxed;
-
 use meowtonin::*;
 use crate::{defines::GAS_COUNT, types::*};
 
@@ -36,13 +34,14 @@ pub fn initialize_all_zlevels() {
 }
 
 #[byond_fn]
-pub fn set_wall(value: ByondValue, x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<()> {
-    let value = value.get_number()? as usize != 0;
+pub fn set_wall(wall: ByondValue, x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult<()> {
+    let wall = wall.get_number()? as usize != 0;
     let x = x.get_number()? as usize - 1;
     let y = y.get_number()? as usize - 1;
     let z = z.get_number()? as usize - 1;
 
-    
+    let lock = GOONMOS.read().unwrap();
+    lock.set_wall_at_coords(x, y, z, wall);
 
     Ok(())
 }
@@ -130,7 +129,7 @@ pub fn get_tile_info(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult
     (0..GAS_COUNT).for_each(|idx| info.push(tile.gas.get_gas(idx)));
     info.push(tile.heat_capacity());
     info.push(tile.get_temperature());
-    info.push(tile.sharing_coefficent.load(Relaxed));
+    info.push(tile.sharing_coefficent.get());
     info.push(tile.pressure());
 
     Ok(info)

@@ -1,5 +1,5 @@
 use meowtonin::*;
-use crate::{defines::GAS_COUNT, types::*};
+use crate::{defines::GAS_COUNT, world::*};
 
 #[byond_fn]
 pub fn set_panic_location(path: ByondValue) {
@@ -136,10 +136,8 @@ pub fn get_tile_info(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult
 }
 
 #[byond_fn]
-pub fn tick() -> ByondResult<ByondValue> {
-    if GOONMOS.is_poisoned() { //uhoh
-        return Ok(ByondValue::new_num(1.0_f32))
-    }
+pub fn tick() -> ByondResult<f32> {
+    let time = std::time::Instant::now();
     GOONMOS.read().unwrap().process_world();
-    Ok(ByondValue::NULL)
+    Ok(time.elapsed().as_micros() as f32)
 }

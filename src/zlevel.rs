@@ -1,5 +1,7 @@
 use grid::Grid;
 use rayon::prelude::*;
+use crate::defines::MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION;
+use crate::defines::T_0C;
 use crate::types::*;
 use crate::world::*;
 
@@ -39,7 +41,7 @@ impl Zlevel {
 		self.tiles.get(x, y)
 	}
 
-	pub(crate) fn precalculate_wall_sides(&self) {
+	pub(crate) fn precalculate_values(&self) {
 		self.tiles.flatten()
 		.par_iter()
 		.enumerate()
@@ -172,17 +174,12 @@ impl Zlevel {
 				if tile.superconducting.get() {
 					let wall = tile.wall.get();
 					let mut our_heat_delta = deltas[(row,col)].get();
-
-					if let TileStatus::Exposed(idx) = tile.status.get()
-						&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx as usize)
-						&& (wall || environment.wall.get()) {
-							our_heat_delta -= tile.temperature_share(&environment, 0.18);
-						}
+					let our_coefficient = tile.conduction_coefficient.get() as f32;
 
 					let up = self.try_get_coords(row, col+1);
 					if let Some(neighbor) = up && (wall || neighbor.wall.get()) && 
 					neighbor.status.get() != TileStatus::Sealed {
-						let delta = tile.temperature_share(neighbor, 0.18);
+						let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 						our_heat_delta -= delta;
 						deltas[(row,col+1)].replace(deltas[(row,col+1)].get() + delta);
 						neighbor.check_superconduction(false);
@@ -191,7 +188,7 @@ impl Zlevel {
 					let right = self.try_get_coords(row+1, col);
 					if let Some(neighbor) = right && (wall || neighbor.wall.get()) && 
 					neighbor.status.get() != TileStatus::Sealed {
-						let delta = tile.temperature_share(neighbor, 0.18);
+						let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 						our_heat_delta -= delta;
 						deltas[(row+1,col)].replace(deltas[(row+1,col)].get() + delta);
 						neighbor.check_superconduction(false);
@@ -201,7 +198,7 @@ impl Zlevel {
 						let down = self.try_get_coords(row, col-1);
 						if let Some(neighbor) = down && (wall || neighbor.wall.get()) &&
 						neighbor.status.get() != TileStatus::Sealed {
-							let delta = tile.temperature_share(neighbor, 0.18);
+							let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 							our_heat_delta -= delta;
 							deltas[(row,col-1)].replace(deltas[(row,col-1)].get() + delta);
 							neighbor.check_superconduction(false);
@@ -212,14 +209,22 @@ impl Zlevel {
 						let left = self.try_get_coords(row-1, col);
 						if let Some(neighbor) = left && (wall || neighbor.wall.get()) && 
 						neighbor.status.get() != TileStatus::Sealed {
-							let delta = tile.temperature_share(neighbor, 0.18);
+							let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 							our_heat_delta -= delta;
 							deltas[(row-1,col)].replace(deltas[(row-1,col)].get() + delta);
 							neighbor.check_superconduction(false);
 						}
 					}
-
-					our_heat_delta -= tile.temperature_expose(2.7, 7000.0, 0.15);
+					
+					if tile.get_temperature() > T_0C {
+						if let TileStatus::Exposed(idx) = tile.status.get()
+							&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx as usize)
+							&& (wall || environment.wall.get()) {
+								our_heat_delta -= tile.temperature_share(&environment, 0.1*(our_coefficient+environment.conduction_coefficient.get() as f32)/12.0);
+						} else {
+							our_heat_delta -= tile.temperature_expose(2.7, 7.0, 0.1*(our_coefficient + 1.0)/12.0);
+						}
+					}
 
 					deltas[(row,col)].replace(our_heat_delta);
 				}
@@ -235,17 +240,12 @@ impl Zlevel {
 			if tile.superconducting.get() {
 				let wall = tile.wall.get();
 				let mut our_heat_delta = deltas[(row,col)].get();
-
-				if let TileStatus::Exposed(idx) = tile.status.get()
-					&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx as usize)
-					&& (wall || environment.wall.get()) {
-						our_heat_delta -= tile.temperature_share(&environment, 0.18);
-					}
+				let our_coefficient = tile.conduction_coefficient.get() as f32;
 
 				let up = self.try_get_coords(row, col+1);
 				if let Some(neighbor) = up && (wall || neighbor.wall.get()) && 
 				neighbor.status.get() != TileStatus::Sealed {
-					let delta = tile.temperature_share(neighbor, 0.18);
+					let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 					our_heat_delta -= delta;
 					deltas[(row,col+1)].replace(deltas[(row,col+1)].get() + delta);
 					neighbor.check_superconduction(false);
@@ -254,7 +254,7 @@ impl Zlevel {
 				let right = self.try_get_coords(row+1, col);
 				if let Some(neighbor) = right && (wall || neighbor.wall.get()) && 
 				neighbor.status.get() != TileStatus::Sealed {
-					let delta = tile.temperature_share(neighbor, 0.18);
+					let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 					our_heat_delta -= delta;
 					deltas[(row+1,col)].replace(deltas[(row+1,col)].get() + delta);
 					neighbor.check_superconduction(false);
@@ -264,7 +264,7 @@ impl Zlevel {
 					let down = self.try_get_coords(row, col-1);
 					if let Some(neighbor) = down && (wall || neighbor.wall.get()) &&
 					neighbor.status.get() != TileStatus::Sealed {
-						let delta = tile.temperature_share(neighbor, 0.18);
+						let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 						our_heat_delta -= delta;
 						deltas[(row,col-1)].replace(deltas[(row,col-1)].get() + delta);
 						neighbor.check_superconduction(false);
@@ -275,26 +275,34 @@ impl Zlevel {
 					let left = self.try_get_coords(row-1, col);
 					if let Some(neighbor) = left && (wall || neighbor.wall.get()) && 
 					neighbor.status.get() != TileStatus::Sealed {
-						let delta = tile.temperature_share(neighbor, 0.18);
+						let delta = tile.temperature_share(neighbor, 0.1*(our_coefficient+neighbor.conduction_coefficient.get() as f32)/12.0);
 						our_heat_delta -= delta;
 						deltas[(row-1,col)].replace(deltas[(row-1,col)].get() + delta);
 						neighbor.check_superconduction(false);
 					}
 				}
-
-				our_heat_delta -= tile.temperature_expose(2.7, 7000.0, 0.15);
+				
+				if tile.get_temperature() > T_0C {
+					if let TileStatus::Exposed(idx) = tile.status.get()
+						&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx as usize)
+						&& (wall || environment.wall.get()) {
+							our_heat_delta -= tile.temperature_share(&environment, 0.1*(our_coefficient+environment.conduction_coefficient.get() as f32)/12.0);
+					} else {
+						our_heat_delta -= tile.temperature_expose(2.7, 7.0, 0.1*(our_coefficient + 1.0)/12.0);
+					}
+				}
 
 				deltas[(row,col)].replace(our_heat_delta);
 			}
 		});
 
-		self.tiles.flatten().par_iter().zip(deltas.flatten()).for_each(|(grid, delta)| {
-			match grid.status.get() {
+		self.tiles.flatten().par_iter().zip(deltas.flatten()).for_each(|(tile, delta)| {
+			match tile.status.get() {
 				TileStatus::Immutable => (),
 				TileStatus::Sealed => (),
 				_ => {
-					grid.change_thermal_energy(delta.get());
-					grid.check_superconduction(false);
+					tile.change_thermal_energy(delta.get());
+					if tile.get_temperature() < MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION { tile.superconducting.replace(false); }
 				},
 			}
 		});

@@ -59,12 +59,12 @@ impl World {
 			let gas: [f32; GAS_COUNT] = core::array::from_fn(|idx| {
 				default[idx]
 			});
-			let other: [f32; 5] = core::array::from_fn(|idx| {
+			let other: [f32; 6] = core::array::from_fn(|idx| {
 				default[GAS_COUNT+idx]
 			});
 			((coords.x() as usize - 1, coords.y() as usize - 1), gas, other)
 		})
-		.collect::<Vec<((usize, usize), [f32; GAS_COUNT], [f32; 5])>>()
+		.collect::<Vec<((usize, usize), [f32; GAS_COUNT], [f32; 6])>>()
 		.par_iter()
 		.for_each(|((x, y), gases, other)| {
 			let tile = lock.try_get_coords(*x, *y).unwrap();
@@ -82,9 +82,10 @@ impl World {
 				_ => panic!("dumb fuck!"),
 			});
 			tile.wall.replace(other[4] != 0.0);
+			tile.conduction_coefficient.replace(other[5] as u8);
 		});
 
-		lock.precalculate_wall_sides();
+		lock.precalculate_values();
 	}
 
 	pub(crate) fn try_get_environment(&self, idx: usize) -> Option<Tile> {

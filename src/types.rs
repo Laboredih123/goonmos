@@ -26,8 +26,8 @@ impl<T: Copy> TrustMe<T> {
 	}
 
 	#[inline(always)]
-	pub(crate) fn replace(&self, value: T) {
-		self.0.set(value);
+	pub(crate) fn replace(&self, value: T) -> T {
+		self.0.replace(value)
 	}
 }
 
@@ -110,13 +110,19 @@ impl GasMixture {
 		let value = current + value;
 		self.set_gas(index, value);
 	}
+
+	#[inline]
+	pub fn get_as_array(&self) -> &[f32; GAS_COUNT] {
+        unsafe { std::mem::transmute(&self.gases) }
+    }
 	
 	pub(crate) fn refresh_cache(&self) {
 		let mut moles_sum = 0.0;
 		let mut heat_capacity_sum = 0.0;
+		let our_gas = self.get_as_array();
 		(0..GAS_COUNT).for_each(|idx| {
-			moles_sum += self.get_gas(idx);
-			heat_capacity_sum += self.get_gas(idx) * SPECIFIC_HEATS[idx];
+			moles_sum += our_gas[idx];
+			heat_capacity_sum += our_gas[idx] * SPECIFIC_HEATS[idx];
 		});
 		self.moles.replace(moles_sum);
 		self.heat_capacity.replace(heat_capacity_sum);
@@ -150,7 +156,7 @@ impl GasMixture {
 impl From<[TrustMe<f32>; GAS_COUNT]> for GasMixture {
 	fn from(value: [TrustMe<f32>; GAS_COUNT]) -> Self {
 		GasMixture {
-			gases: value, //same sizes
+			gases: value,
 			heat_capacity: 0.0.into(),
 			moles: 0.0.into(),
 			recalculate: true.into()
@@ -184,6 +190,7 @@ pub(crate) struct Tile {
 	pub(crate) wall: TrustMe<bool>,
 	pub(crate) sharing_coefficent: TrustMe<f32>,
 	pub(crate) superconducting: TrustMe<bool>,
+	pub(crate) conduction_coefficient: TrustMe<u8>,
 }
 
 impl Default for Tile {
@@ -196,6 +203,7 @@ impl Default for Tile {
 			wall: false.into(),
 			sharing_coefficent: 0.2.into(),
 			superconducting: false.into(),
+			conduction_coefficient: 6.into(),
 		}
 	}
 }
@@ -215,7 +223,6 @@ impl Tile {
 	#[inline]
 	pub(crate) fn change_thermal_energy(&self, value: f32) {
 		let new_value = self.get_thermal_energy() + value;
-		if !new_value.is_finite() { return; }
 		self.thermal_energy.replace(new_value);
 	}
 
@@ -227,7 +234,6 @@ impl Tile {
 	#[inline]
 	pub(crate) fn set_temperature(&self, value: f32) {
 		let new_value = value * self.heat_capacity();
-		if !new_value.is_finite() { return; }
 		self.thermal_energy.replace(new_value);
 	}
 
@@ -243,10 +249,12 @@ impl Tile {
 				return None
 			}
 
+		let our_gas = self.gas.get_as_array();
+		let sharer_gas = sharer.gas.get_as_array();
+
 		let deltas: [f32; GAS_COUNT] = core::array::from_fn(|idx| {
-			let delta = self.gas.get_gas(idx) - sharer.gas.get_gas(idx);
-			let scaled_delta = if delta > 0.0 { delta * our_coeff } else { delta * sharer_coeff };
-			if scaled_delta.abs() > ATMOS_EPSILON { scaled_delta } else { 0.0 }
+			let delta = our_gas[idx] - sharer_gas[idx];
+			if delta > 0.0 { delta * our_coeff } else { delta * sharer_coeff }
 		});
 		
 		let mut exchange_energy = 0.0;
@@ -295,43 +303,46 @@ impl Tile {
 			return;
 		}
 
-		if self.get_temperature() > 900.0 && self.gas.get_gas(GAS_TOXINS) > ATMOS_EPSILON && self.gas.get_gas(GAS_CARBON_DIOXIDE) > ATMOS_EPSILON {
-			if self.gas.get_gas(GAS_AGENT_B) > ATMOS_EPSILON {
-				let reaction_rate = (self.gas.get_gas(GAS_CARBON_DIOXIDE)*0.75)
-					.min((self.gas.get_gas(GAS_TOXINS)*0.25)
-					.min(self.gas.get_gas(GAS_AGENT_B)*0.05));
+		let temperature = self.get_temperature();
+		let gas_array = self.gas.get_as_array();
+
+		if temperature > 900.0 && gas_array[GAS_TOXINS] > ATMOS_EPSILON && gas_array[GAS_CARBON_DIOXIDE] > ATMOS_EPSILON {
+			if gas_array[GAS_AGENT_B] > ATMOS_EPSILON {
+				let reaction_rate = (gas_array[GAS_CARBON_DIOXIDE]*0.75)
+					.min((gas_array[GAS_TOXINS]*0.25)
+					.min(gas_array[GAS_AGENT_B]*0.05));
 				if reaction_rate > ATMOS_EPSILON {
 					self.gas.adjust_gas(GAS_CARBON_DIOXIDE, -reaction_rate);
 					self.gas.adjust_gas(GAS_OXYGEN, reaction_rate);
 					self.gas.adjust_gas(GAS_AGENT_B, -reaction_rate*0.05);
-					self.change_thermal_energy(20000.0 * reaction_rate);
+					self.change_thermal_energy(20.0 * reaction_rate);
 				}
 			}
 
-			if self.gas.get_gas(GAS_FARTS) > ATMOS_EPSILON {
-				let reaction_rate = (self.gas.get_gas(GAS_CARBON_DIOXIDE)*0.75)
-					.min((self.gas.get_gas(GAS_TOXINS)*0.25)
-					.min(self.gas.get_gas(GAS_FARTS)*0.05));
+			if gas_array[GAS_FARTS] > ATMOS_EPSILON {
+				let reaction_rate = (gas_array[GAS_CARBON_DIOXIDE]*0.75)
+					.min((gas_array[GAS_TOXINS]*0.25)
+					.min(gas_array[GAS_FARTS]*0.05));
 				if reaction_rate > ATMOS_EPSILON {
 					self.gas.adjust_gas(GAS_CARBON_DIOXIDE, -reaction_rate);
 					self.gas.adjust_gas(GAS_TOXINS, reaction_rate);
 					self.gas.adjust_gas(GAS_FARTS, -reaction_rate*0.05);
-					self.change_thermal_energy(10000.0 * reaction_rate);
+					self.change_thermal_energy(10.0 * reaction_rate);
 				}
 			}
 		}
 
-		if self.gas.get_gas(GAS_TOXINS) > ATMOS_EPSILON && self.get_temperature() > FIRE_MINIMUM_TEMPERATURE_TO_EXIST {
+		if gas_array[GAS_TOXINS] > ATMOS_EPSILON && temperature > FIRE_MINIMUM_TEMPERATURE_TO_EXIST {
 			let temperature_scale = if self.get_temperature() > PLASMA_UPPER_TEMPERATURE{
 				1.0 
 			} else { 
-				(self.get_temperature() - PLASMA_MINIMUM_BURN_TEMPERATURE) / (PLASMA_UPPER_TEMPERATURE - PLASMA_MINIMUM_BURN_TEMPERATURE)
+				(temperature - PLASMA_MINIMUM_BURN_TEMPERATURE) / (PLASMA_UPPER_TEMPERATURE - PLASMA_MINIMUM_BURN_TEMPERATURE)
 			};
 			let oxygen_burn_rate = 1.4 - temperature_scale;
-			let plasma_burn_rate = if self.gas.get_gas(GAS_OXYGEN) > self.gas.get_gas(GAS_TOXINS) * PLASMA_OXYGEN_FULLBURN {
-				self.gas.get_gas(GAS_TOXINS) * temperature_scale / 4.0
+			let plasma_burn_rate = if gas_array[GAS_OXYGEN] > gas_array[GAS_TOXINS] * PLASMA_OXYGEN_FULLBURN {
+				gas_array[GAS_TOXINS] * temperature_scale / 4.0
 			} else {
-				(self.gas.get_gas(GAS_OXYGEN) / PLASMA_OXYGEN_FULLBURN) * temperature_scale / 4.0
+				(gas_array[GAS_OXYGEN] / PLASMA_OXYGEN_FULLBURN) * temperature_scale / 4.0
 			};
 
 			if plasma_burn_rate > ATMOS_EPSILON {
@@ -345,6 +356,10 @@ impl Tile {
 
 	#[inline]
 	pub(crate) fn check_superconduction(&self, starting: bool) {
+		if self.superconducting.get() {
+			return
+		}
+
 		match self.status.get() {
 			TileStatus::Immutable => return,
 			TileStatus::Sealed => return,

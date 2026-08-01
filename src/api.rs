@@ -28,9 +28,11 @@ pub fn initialize(maxx: ByondValue, maxy: ByondValue, maxz: ByondValue) -> Byond
 }
 
 #[byond_fn]
-pub fn initialize_all_zlevels() {
+pub fn initialize_all_zlevels() -> f32 {
     let lock = GOONMOS.read().unwrap();
+    let time = std::time::Instant::now();
     lock.initialize_all_zlevels_to_map();
+    time.elapsed().as_micros() as f32
 }
 
 #[byond_fn]
@@ -131,13 +133,15 @@ pub fn get_tile_info(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult
     info.push(tile.get_temperature());
     info.push(tile.sharing_coefficent.get());
     info.push(tile.pressure());
+    info.push(tile.get_thermal_energy());
+    info.push(tile.conduction_coefficient.get() as f32);
 
     Ok(info)
 }
 
 #[byond_fn]
-pub fn tick() -> ByondResult<f32> {
+pub fn tick() -> f32 {
     let time = std::time::Instant::now();
     GOONMOS.read().unwrap().process_world();
-    Ok(time.elapsed().as_micros() as f32)
+    time.elapsed().as_micros() as f32
 }

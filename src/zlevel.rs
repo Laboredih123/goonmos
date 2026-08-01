@@ -89,7 +89,6 @@ impl Zlevel {
 		self.tiles.flatten()
 		.par_iter()
 		.enumerate()
-		.with_min_len(9000)
 		.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
 		.for_each(|(row, col, tile)| {
 			if !(tile.wall.get() || matches!(tile.status.get(), TileStatus::Immutable | TileStatus::Sealed)) {

@@ -143,5 +143,5 @@ pub fn get_tile_info(x: ByondValue, y: ByondValue, z: ByondValue) -> ByondResult
 pub fn tick() -> f32 {
     let time = std::time::Instant::now();
     GOONMOS.read().unwrap().process_world();
-    time.elapsed().as_micros() as f32
+    time.elapsed().as_micros() as f32 / 1000.0
 }

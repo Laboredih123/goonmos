@@ -244,8 +244,7 @@ impl Tile {
 
 	
 	pub(crate) fn share(&self, sharer: &Tile, our_coeff: f32, sharer_coeff: f32) -> Option<GasMixtureDelta> {
-		if sharer.wall.get() || sharer.status.get() == TileStatus::Sealed || (
-			sharer.status.get() == TileStatus::Immutable && self.status.get() == TileStatus::Immutable) {
+		if sharer.wall.get() || sharer.status.get() == TileStatus::Sealed {
 				return None
 			}
 
@@ -357,7 +356,8 @@ impl Tile {
 	#[inline]
 	pub(crate) fn check_superconduction(&self, starting: bool) {
 		if self.superconducting.get() {
-			return
+			self.superconducting.replace(self.get_temperature() > MINIMUM_TEMPERATURE_FOR_SUPERCONDUCTION);
+			return;
 		}
 
 		match self.status.get() {
@@ -371,11 +371,6 @@ impl Tile {
 	
 	#[inline]
 	pub(crate) fn apply(&self, adder: &GasMixtureDelta) {
-		match self.status.get() {
-			TileStatus::Sealed => return,
-			TileStatus::Immutable => return,
-			_ => (),
-		}
 		self.change_thermal_energy(adder.thermal_energy.get());
 
 		let gases = adder.get_as_array();

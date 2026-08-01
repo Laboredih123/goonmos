@@ -46,7 +46,7 @@ pub(crate) const ATMOS_EPSILON: f32 = 0.0001;
 
 pub(crate) const MINIMUM_HEAT_CAPACITY: f32 = 0.0001;
 
-pub(crate) const _T_CMB: f32 = 2.7;
+pub(crate) const T_CMB: f32 = 2.7;
 
 pub(crate) const T_0C: f32 = 273.15;
 

@@ -71,6 +71,11 @@ impl GasMixtureDelta {
 
 		self.thermal_energy.replace(self.thermal_energy.get() + adder.thermal_energy.get());
 	}
+
+	#[inline]
+	pub(crate) fn get_temperature(&self) -> f32 {
+		self.thermal_energy.get() / self.get_as_array().iter().zip(SPECIFIC_HEATS).map(|(gas, heat)| gas * heat).sum::<f32>()
+	}
 	
 	#[inline]
 	pub(crate) fn subtract(&self, adder: &GasMixtureDelta) {
@@ -191,23 +196,26 @@ pub(crate) struct Tile {
 	pub(crate) sharing_coefficent: TrustMe<f32>,
 	pub(crate) superconducting: TrustMe<bool>,
 	pub(crate) conduction_coefficient: TrustMe<u8>,
+	pub(crate) hotspot_temperature: TrustMe<f32>,
+	pub(crate) hotspot_volume: TrustMe<f32>,
 }
 
 impl Default for Tile {
 	fn default() -> Self {
 		Tile {
 			gas: GasMixture::default(),
-			status: TileStatus::Normal.into(),
+			status: TileStatus::Sealed.into(), // reduces performance hit of processing a newly made zlevel
 			heat_capacity: 20000.0.into(),
 			thermal_energy: 0.0.into(),
 			wall: false.into(),
 			sharing_coefficent: 0.2.into(),
 			superconducting: false.into(),
 			conduction_coefficient: 6.into(),
+			hotspot_temperature: 0.0.into(),
+			hotspot_volume: 0.0.into(),
 		}
 	}
 }
-
 
 impl Tile {
 	#[inline]
@@ -218,6 +226,11 @@ impl Tile {
 	#[inline]
 	pub(crate) fn get_thermal_energy(&self) -> f32 {
 		self.thermal_energy.get()
+	}
+
+	#[inline]
+	pub(crate) fn set_thermal_energy(&self, value: f32) {
+		self.thermal_energy.replace(value);
 	}
 
 	#[inline]
@@ -238,12 +251,18 @@ impl Tile {
 	}
 
 	#[inline]
+	pub(crate) fn adjust_temperature(&self, value: f32) {
+		let new_value = value * self.heat_capacity();
+		self.thermal_energy.replace(self.thermal_energy.get() + new_value);
+	}
+
+	#[inline]
 	pub(crate) fn pressure(&self) -> f32 {
 		(self.gas.moles() * IDEAL_GAS_CONSTANT * self.get_temperature()) / CELL_VOLUME
 	}
 
 	
-	pub(crate) fn share(&self, sharer: &Tile, our_coeff: f32, sharer_coeff: f32) -> Option<GasMixtureDelta> {
+	pub(crate) fn share(&self, sharer: &Tile, our_coeff: f32, sharer_coeff: f32) -> Option<(GasMixtureDelta, f32)> {
 		if sharer.wall.get() || sharer.status.get() == TileStatus::Sealed {
 				return None
 			}
@@ -273,7 +292,9 @@ impl Tile {
 			}
 		}
 
-		Some(GasMixtureDelta::new(deltas, exchange_energy))
+		let delta_p = self.get_temperature() * (self.gas.moles() + deltas.iter().sum::<f32>()) - sharer.get_temperature()*(sharer.gas.moles() - deltas.iter().sum::<f32>());
+
+		Some((GasMixtureDelta::new(deltas, exchange_energy), delta_p * IDEAL_GAS_CONSTANT / CELL_VOLUME))
 	}
 
 	/// positive means us to them
@@ -297,9 +318,9 @@ impl Tile {
 	}
 
 	
-	pub(crate) fn react(&self) {
+	pub(crate) fn react(&self) -> bool {
 		if matches!(self.status.get(), TileStatus::Immutable | TileStatus::Sealed) {
-			return;
+			return false;
 		}
 
 		let temperature = self.get_temperature();
@@ -349,8 +370,10 @@ impl Tile {
 				self.gas.adjust_gas(GAS_OXYGEN, -plasma_burn_rate * oxygen_burn_rate);
 				self.gas.adjust_gas(GAS_CARBON_DIOXIDE, plasma_burn_rate / 3.0);
 				self.change_thermal_energy(FIRE_PLASMA_ENERGY_RELEASED * plasma_burn_rate);
+				return true;
 			}
 		}
+		false
 	}
 
 	#[inline]
@@ -389,9 +412,12 @@ impl Tile {
 			let delta = self.gas.get_gas(idx) * ratio;
 			deltas[idx] = delta;
 			thermal_energy += delta * specific_heat * temperature;
-			self.gas.adjust_gas(idx, -delta);
 		});
-		self.change_thermal_energy(-thermal_energy);
+
+		if matches!(self.status.get(), TileStatus::Normal | TileStatus::Exposed(_)) {
+			(0..GAS_COUNT).for_each(|idx| self.gas.adjust_gas(idx, -deltas[idx]));
+			self.change_thermal_energy(-thermal_energy);
+		}
 
 		GasMixtureDelta::new(deltas, thermal_energy)
 	}

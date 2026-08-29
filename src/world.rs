@@ -46,11 +46,15 @@ impl World {
 	}
 
 	pub(crate) fn initialize_zlevel_to_map(&self, z: usize) {
+		self.initialize_block_to_map(1, 1, self.maxx.get(), self.maxy.get(), z);
+	}
+
+	pub(crate) fn initialize_block_to_map(&self, low_x: u16, low_y: u16, high_x: u16, high_y: u16, z: usize) {
 		let lock = &self.zlevels.lock().unwrap()[z];
 		let z = z + 1;
 		block(
-	ByondXYZ::from((1, 1, z as u16)),
-	ByondXYZ::from((self.maxx.get() as u16, self.maxy.get() as u16, z as u16)))
+	ByondXYZ::from((low_x, low_y, z as u16)),
+	ByondXYZ::from((high_x, high_y, z as u16)))
 		.expect("Can't find that block!")
 		.iter()
 		.map(|turf| {
@@ -76,16 +80,15 @@ impl World {
 			tile.set_temperature(other[1]);
 			tile.status.replace(match other[2] as usize {
 				0 => TileStatus::Normal,
-				1 => TileStatus::Sealed,
+				1 => TileStatus::Exposed(other[3] as u8),
 				2 => TileStatus::Immutable,
-				3 => TileStatus::Exposed(other[3] as u8),
+				3 => TileStatus::Sealed,
 				_ => panic!("dumb fuck!"),
 			});
 			tile.wall.replace(other[4] != 0.0);
 			tile.conduction_coefficient.replace(other[5] as u8);
 		});
-
-		lock.precalculate_values();
+		lock.precalculate_values(low_x as usize - 1, low_y as usize - 1, high_x as usize - 1, high_y as usize - 1);
 	}
 
 	pub(crate) fn try_get_environment(&self, idx: usize) -> Option<Tile> {
@@ -112,6 +115,10 @@ impl World {
 		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").pressure()
 	}
 
+	pub(crate) fn get_moles_at_coords(&self, x: usize, y: usize, z: usize) -> f32 {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").gas.moles()
+	}
+
 	pub(crate) fn get_temperature_at_coords(&self, x: usize, y: usize, z: usize) -> f32 {
 		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").get_temperature()
 	}
@@ -121,18 +128,40 @@ impl World {
 	}
 
 	pub(crate) fn adjust_temperature_at_coords(&self, value: f32, x: usize, y: usize, z: usize) {
-		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").set_temperature(value);
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").adjust_temperature(value);
+	}
+
+	pub(crate) fn get_heat_capacity_at_coords(&self, x: usize, y: usize, z: usize) -> f32 {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").heat_capacity()
 	}
 
 	pub(crate) fn get_thermal_energy_at_coords(&self, x: usize, y: usize, z: usize) -> f32 {
 		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").get_thermal_energy()
 	}
 
+	pub(crate) fn set_thermal_energy_at_coords(&self, value: f32, x: usize, y: usize, z: usize) {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").set_thermal_energy(value);
+	}
+
+	pub(crate) fn change_thermal_energy_at_coords(&self, value: f32, x: usize, y: usize, z: usize) {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").change_thermal_energy(value);
+	}
+
+	pub(crate) fn mimic_temperature_exchange(&self, temperature: f32, heat_capacity: f32, coefficient: f32, x: usize, y: usize, z: usize) -> f32 {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").temperature_expose(temperature, heat_capacity, coefficient)
+	}
+
+	pub(crate) fn remove_ratio_at_coords(&self, ratio: f32, x: usize, y: usize, z: usize) -> GasMixtureDelta {
+		self.zlevels.lock().unwrap()[z].tiles.get(x, y).expect("Tile doesn't exist!").remove_ratio(ratio)
+	}
+
 	pub(crate) fn set_wall_at_coords(&self, x: usize, y: usize, z: usize, wall: bool) {
 		self.zlevels.lock().unwrap()[z].set_wall(x, y, wall);
 	}
 
-	pub(crate) fn process_world(&self) {
-		self.zlevels.lock().unwrap().iter().for_each(|x| x.tick());
+	pub(crate) fn process_zlevel(&self, z: usize) {
+		let (movement, fires) = self.zlevels.lock().unwrap()[z].tick();
+
+		
 	}
 }

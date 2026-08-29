@@ -7,14 +7,12 @@ use crate::world::*;
 
 pub(crate) struct Zlevel {
 	pub(crate) tiles: Grid<Tile>,
-	pub(crate) paused: bool,
 }
 
 impl Zlevel {
 	pub(crate) fn new(maxx: usize, maxy: usize) -> Self {
 		Self {
 			tiles: Grid::new(maxx as usize, maxy as usize),
-			paused: false,
 		}
 	}
 
@@ -40,11 +38,19 @@ impl Zlevel {
 		self.tiles.get(x, y)
 	}
 
-	pub(crate) fn precalculate_values(&self) {
+	pub(crate) fn precalculate_values(&self, low_x: usize, low_y: usize, high_x: usize, high_y: usize) {
 		self.tiles.flatten()
 		.par_iter()
 		.enumerate()
-		.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
+		.filter_map(|(idx, tile)| {
+			let row = idx / self.tiles.cols(); 
+			let col = idx % self.tiles.cols();
+			if (low_x..=high_x).contains(&row) && (low_y..=high_y).contains(&col) {
+				Some((row, col, tile))
+			} else {
+				None
+			}
+		})
 		.for_each(|(row, col, tile)| {
 			let mut count = 1.0;
 			if let TileStatus::Exposed(_) = tile.status.get() { count += 1.0}
@@ -80,55 +86,81 @@ impl Zlevel {
 			self.try_get_coords(row-1, col).and_then(update_sharer);
 		}
 
-		if wall { tile.gas.zero_out(); }
+		if wall {
+			tile.gas.zero_out();
+			tile.hotspot_temperature.replace(0.0);
+			tile.hotspot_volume.replace(0.0);
+		}
 	}
 
-	pub(crate) fn process_flow(&self) {
+	pub(crate) fn process_flow(&self) -> Vec<((u16, u16), (u8, f32))> {
 		let deltas: Grid<GasMixtureDelta> = Grid::new(self.tiles.rows(), self.tiles.cols());
 		
-		self.tiles.flatten()
+		let moving_tiles = self.tiles.flatten()
 		.par_iter()
 		.enumerate()
 		.map(|(idx, tile)| { (idx / self.tiles.cols(), idx % self.tiles.cols(), tile) })
-		.for_each(|(row, col, tile)| {
+		.filter_map(|(row, col, tile)| {
 			if !(tile.wall.get() || matches!(tile.status.get(), TileStatus::Immutable | TileStatus::Sealed)) {
 				let our_coeff = tile.sharing_coefficent.get();
+				let mut delta_ps: (f32, f32) = Default::default();
 
 				if let TileStatus::Exposed(idx) = tile.status.get()
 					&& let Some(environment) = GOONMOS.read().unwrap().try_get_environment(idx as usize) 
-						&& let Some(delta) = tile.share(&environment, our_coeff, 0.5) {
+						&& let Some((delta, _)) = tile.share(&environment, our_coeff, 0.5) {
 							deltas[(row, col)].subtract(&delta);
 				}
 
-				let up = self.try_get_coords(row, col+1);
-				if let Some(neighbor) = up
-					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+				if let Some(neighbor) = self.try_get_coords(row, col+1)
+					&& let Some((delta, delta_p)) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
 						deltas[(row,col)].subtract(&delta);
+						delta_ps.1 += delta_p;
 				}
 				
-				let right = self.try_get_coords(row+1, col);
-				if let Some(neighbor) = right
-					&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+				if let Some(neighbor) = self.try_get_coords(row+1, col)
+					&& let Some((delta, delta_p)) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
 						deltas[(row,col)].subtract(&delta);
+						delta_ps.0 += delta_p;
 				}
 
 				if col > 0 {
-					let up = self.try_get_coords(row, col-1);
-					if let Some(neighbor) = up
-						&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+					if let Some(neighbor) = self.try_get_coords(row, col-1)
+						&& let Some((delta, delta_p)) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
 							deltas[(row,col)].subtract(&delta);
+							delta_ps.1 -= delta_p;
 					}
 				}
 				
 				if row > 0 {
-					let right = self.try_get_coords(row-1, col);
-					if let Some(neighbor) = right
-						&& let Some(delta) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
+					if let Some(neighbor) = self.try_get_coords(row-1, col)
+						&& let Some((delta, delta_p)) = tile.share(neighbor, our_coeff, neighbor.sharing_coefficent.get()) {
 							deltas[(row,col)].subtract(&delta);
+							delta_ps.0 -= delta_p;
 					}
+				}		
+				
+				if delta_ps.0.abs() < MINIMUM_DELTA_PRESSURE && delta_ps.1.abs() < MINIMUM_DELTA_PRESSURE {
+					None
+				} else {
+					let (dir, pressure) = if delta_ps.0.abs() > delta_ps.1.abs() {
+						if delta_ps.0 > 0.0 {
+							(4, delta_ps.0.abs())
+						} else {
+							(8, delta_ps.0.abs())
+						}
+					} else {
+						if delta_ps.1 > 0.0 {
+							(1, delta_ps.1.abs())
+						} else {
+							(2, delta_ps.1.abs())
+						}
+					};
+					Some(((row as u16, col as u16), (dir, pressure)))
 				}
+			} else {
+				None
 			}
-		});
+		}).collect::<Vec<((u16, u16), (u8, f32))>>();
 
 		self.tiles.flatten().par_iter().zip(deltas.flatten()).for_each(|(grid, delta)| {
 			match grid.status.get() {
@@ -142,10 +174,13 @@ impl Zlevel {
 				},
 			}
 		});
+
+		moving_tiles
 	}
 
-	fn process_reactions(&self) {
-		self.tiles.flatten().par_iter().for_each(|tile| tile.react());
+	fn process_reactions(&self) -> Vec<usize> {
+		self.tiles.flatten().par_iter().enumerate()
+			.filter_map(|(index, tile)| if tile.react() { Some(index) } else { None } ).collect::<Vec<usize>>()
 	}
 
 	fn process_superconduction(&self) {
@@ -288,12 +323,10 @@ impl Zlevel {
 		});
 	}
 
-	pub(crate) fn tick(&self) {
-		if self.paused {
-			return;
-		}
-			self.process_reactions();
-			self.process_flow();
-			self.process_superconduction();
-		}
+	pub(crate) fn tick(&self) -> (Vec<((u16, u16), (u8, f32))>, Vec<usize>) {
+		let fires = self.process_reactions();
+		let movement = self.process_flow();
+		self.process_superconduction();		
+		(movement, fires)
+	}
 }
